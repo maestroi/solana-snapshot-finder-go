@@ -244,44 +244,51 @@ func writeSnapshotToFile(snapshotURL, tmpDir, baseDir string, genesis bool) (str
 	return finalFilePath, totalBytes, nil
 }
 
-func validateDownloadedIncremental(cfg config.Config, finalPath string, referenceSlot int) error {
+func validateDownloadedIncremental(cfg config.Config, finalPath string, referenceSlot, expectedBaseSlot int) error {
 	slotStart, slotEnd, err := ExtractIncrementalSnapshotSlots(finalPath)
 	if err != nil {
-		log.Printf("Warning: Failed to extract slots from incremental snapshot: %v", err)
-		return nil
+		_ = os.Remove(finalPath)
+		return &ValidationError{msg: fmt.Sprintf("failed to extract slots from incremental snapshot: %v", err)}
 	}
 
 	if referenceSlot-slotEnd > cfg.IncrementalThreshold {
 		log.Printf("Warning: Incremental snapshot might be old, but keeping it anyway")
 	}
 
-	_, fullSlot, err := findRecentFullSnapshot(cfg.SnapshotPath, referenceSlot, 0)
-	if err != nil {
-		log.Printf("Warning: Could not find full snapshot: %v", err)
-		return nil
+	if expectedBaseSlot <= 0 {
+		_, expectedBaseSlot, err = findRecentFullSnapshot(cfg.SnapshotPath, referenceSlot, 0)
+		if err != nil {
+			_ = os.Remove(finalPath)
+			return &ValidationError{msg: fmt.Sprintf("could not determine expected full snapshot base: %v", err)}
+		}
 	}
 
-	// The incremental is only unusable if it's older than the full snapshot we
-	// already have on disk (its base predates our base, so it can't apply cleanly).
-	// If it's ahead of - or equal to - our local full, it's either a match or a
-	// legitimate "safety" incremental fetched before a newer full snapshot landed
-	// (the local full is stale at comparison time but the safety incremental's
-	// base matches the *remote* full that's still downloading). Keep it either way.
-	if slotStart < fullSlot {
-		log.Printf("Incremental base slot %d is older than local full snapshot slot %d — removing and failing attempt", slotStart, fullSlot)
+	if slotStart != expectedBaseSlot {
+		log.Printf("Incremental base slot %d does not match expected full snapshot slot %d — removing and failing attempt", slotStart, expectedBaseSlot)
 		_ = os.Remove(finalPath)
-		return &ValidationError{msg: fmt.Sprintf("incremental base slot %d < full slot %d", slotStart, fullSlot)}
-	}
-
-	if slotStart > fullSlot {
-		log.Printf("Incremental base slot %d is ahead of local full snapshot slot %d — keeping as safety incremental", slotStart, fullSlot)
-		return nil
+		return &ValidationError{msg: fmt.Sprintf("incremental base slot %d != expected full slot %d", slotStart, expectedBaseSlot)}
 	}
 
 	return nil
 }
 
+// DownloadSnapshot downloads a full snapshot or a normal incremental snapshot.
+// Normal incrementals are validated against the newest full snapshot already on disk.
 func DownloadSnapshot(rpcAddress string, cfg config.Config, snapshotType string, referenceSlot int) error {
+	return downloadSnapshot(rpcAddress, cfg, snapshotType, referenceSlot, 0)
+}
+
+// DownloadIncrementalSnapshot downloads an incremental snapshot that must match
+// the explicitly supplied full snapshot base. This is used by safety mode when
+// the matching full snapshot has not landed on disk yet.
+func DownloadIncrementalSnapshot(rpcAddress string, cfg config.Config, referenceSlot, expectedBaseSlot int) error {
+	if expectedBaseSlot <= 0 {
+		return fmt.Errorf("expected incremental base slot must be greater than zero")
+	}
+	return downloadSnapshot(rpcAddress, cfg, "incremental-", referenceSlot, expectedBaseSlot)
+}
+
+func downloadSnapshot(rpcAddress string, cfg config.Config, snapshotType string, referenceSlot, expectedBaseSlot int) error {
 	log.Printf("Downloading %s snapshot from %s", snapshotType, rpcAddress)
 
 	start := time.Now()
@@ -415,7 +422,7 @@ func DownloadSnapshot(rpcAddress string, cfg config.Config, snapshotType string,
 			log.Printf("Warning: Downloaded snapshot might be old, but keeping it anyway")
 		}
 	} else {
-		if err := validateDownloadedIncremental(cfg, finalPath, referenceSlot); err != nil {
+		if err := validateDownloadedIncremental(cfg, finalPath, referenceSlot, expectedBaseSlot); err != nil {
 			return err
 		}
 	}
