@@ -316,7 +316,7 @@ func processSnapshots(cfg config.Config) {
 				} else {
 					log.Printf("Found safety incremental at %s (base=%d, end=%d)",
 						matchInfo.NodeRPC, matchInfo.BaseSlot, matchInfo.EndSlot)
-					if err := snapshot.DownloadSnapshot(matchInfo.NodeRPC, cfg, "incremental-", referenceSlot); err != nil {
+					if err := snapshot.DownloadIncrementalSnapshot(matchInfo.NodeRPC, cfg, referenceSlot, remoteFullSlot); err != nil {
 						log.Printf("Warning: Failed to download safety incremental: %v", err)
 						bestRPC = handleSafetyDownloadFailure(
 							results,
