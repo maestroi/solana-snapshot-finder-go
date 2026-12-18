@@ -98,3 +98,28 @@ func TestHandleSafetyDownloadFailureExcludesWaitsAndRotates(t *testing.T) {
 		t.Fatalf("slept for %v, want %v", slept, 4*time.Second)
 	}
 }
+
+func TestChooseIncrementalSourceUsesNodeMatchingLocalFull(t *testing.T) {
+	var gotFull, gotMinEnd int
+	src := chooseIncrementalSource(500, 10000, 1000, func(fullSlot, minEndSlot int) (*rpc.IncrementalInfo, error) {
+		gotFull, gotMinEnd = fullSlot, minEndSlot
+		return &rpc.IncrementalInfo{NodeRPC: "http://match", BaseSlot: 500, EndSlot: 9990}, nil
+	})
+
+	if src != "http://match" {
+		t.Fatalf("source = %q, want http://match", src)
+	}
+	if gotFull != 500 || gotMinEnd != 9000 {
+		t.Fatalf("finder called with full=%d minEnd=%d, want 500/9000", gotFull, gotMinEnd)
+	}
+}
+
+func TestChooseIncrementalSourceReturnsEmptyWhenNoMatch(t *testing.T) {
+	src := chooseIncrementalSource(500, 10000, 1000, func(int, int) (*rpc.IncrementalInfo, error) {
+		return nil, errors.New("no incremental with base slot 500 found")
+	})
+
+	if src != "" {
+		t.Fatalf("source = %q, want empty so the caller downloads a new full snapshot", src)
+	}
+}

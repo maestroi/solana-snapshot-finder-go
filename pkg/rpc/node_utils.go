@@ -47,8 +47,12 @@ type IncrementalInfo struct {
 // ProbeIncrementalInfo follows redirects on a node's incremental snapshot endpoint
 // to learn the base/end slots from the filename. Used for matching before downloads.
 func ProbeIncrementalInfo(rpcAddress string) (*IncrementalInfo, error) {
+	return probeIncrementalInfo(rpcAddress, 8*time.Second)
+}
+
+func probeIncrementalInfo(rpcAddress string, timeout time.Duration) (*IncrementalInfo, error) {
 	base := normalizeRPCBase(rpcAddress)
-	client := &http.Client{Timeout: 8 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	extensions := []string{".tar.zst", ".tar.bz2"}
 
 	var lastErr error
@@ -123,6 +127,97 @@ func FindMatchingIncremental(results []NodeEvaluationResult, fullSnapshotSlot in
 				i+1, len(candidates), node.RPC, info.BaseSlot, info.EndSlot)
 			return info, nil
 		}
+	}
+	return nil, fmt.Errorf("no incremental with base slot %d found", fullSnapshotSlot)
+}
+
+// FindMatchingIncrementalParallel probes good/slow nodes concurrently and returns the
+// first incremental whose base slot equals fullSnapshotSlot and whose end slot is at
+// least minEndSlot (minEndSlot <= 0 disables the freshness check). Nodes for which
+// exclude returns true are skipped; exclude may be nil.
+func FindMatchingIncrementalParallel(
+	results []NodeEvaluationResult,
+	fullSnapshotSlot, minEndSlot, workers int,
+	probeTimeout time.Duration,
+	exclude func(rpc string) bool,
+) (*IncrementalInfo, error) {
+	return findMatchingIncrementalParallel(results, fullSnapshotSlot, minEndSlot, workers, exclude,
+		func(rpcAddress string) (*IncrementalInfo, error) {
+			return probeIncrementalInfo(rpcAddress, probeTimeout)
+		})
+}
+
+func findMatchingIncrementalParallel(
+	results []NodeEvaluationResult,
+	fullSnapshotSlot, minEndSlot, workers int,
+	exclude func(rpc string) bool,
+	probe func(rpcAddress string) (*IncrementalInfo, error),
+) (*IncrementalInfo, error) {
+	if fullSnapshotSlot <= 0 {
+		return nil, fmt.Errorf("invalid full snapshot slot: %d", fullSnapshotSlot)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	var candidates []NodeEvaluationResult
+	for _, r := range results {
+		if (r.Status == "good" || r.Status == "slow") && (exclude == nil || !exclude(r.RPC)) {
+			candidates = append(candidates, r)
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Speed > candidates[j].Speed })
+
+	log.Printf("Searching for incremental with base slot %d (end slot >= %d) across %d nodes with %d workers...",
+		fullSnapshotSlot, minEndSlot, len(candidates), workers)
+
+	var (
+		wg    sync.WaitGroup
+		once  sync.Once
+		best  *IncrementalInfo
+		stale atomic.Int64
+	)
+	done := make(chan struct{})
+	jobs := make(chan string)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for addr := range jobs {
+				info, err := probe(addr)
+				if err != nil || info.BaseSlot != fullSnapshotSlot {
+					continue
+				}
+				if info.EndSlot < minEndSlot {
+					stale.Add(1)
+					continue
+				}
+				once.Do(func() {
+					best = info
+					close(done)
+				})
+			}
+		}()
+	}
+
+feed:
+	for _, c := range candidates {
+		select {
+		case jobs <- c.RPC:
+		case <-done:
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	if best != nil {
+		log.Printf("Found matching incremental on %s (base=%d, end=%d)", best.NodeRPC, best.BaseSlot, best.EndSlot)
+		return best, nil
+	}
+	if n := stale.Load(); n > 0 {
+		return nil, fmt.Errorf("found %d incrementals with base slot %d but none with end slot >= %d",
+			n, fullSnapshotSlot, minEndSlot)
 	}
 	return nil, fmt.Errorf("no incremental with base slot %d found", fullSnapshotSlot)
 }
