@@ -168,6 +168,11 @@ func IsGenesisPresent(snapshotPath string) bool {
 	return false
 }
 
+// LocalFullSlot returns the slot of the newest full snapshot on disk.
+func LocalFullSlot(snapshotPath string) (int, error) {
+	_, slot, err := findRecentFullSnapshot(snapshotPath, 0, 0)
+	return slot, err
+}
 
 func ManageSnapshots(cfg config.Config, referenceSlot int) (bool, bool) {
 	log.Println("Checking snapshots...")

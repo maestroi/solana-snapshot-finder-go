@@ -3,6 +3,7 @@ package rpc
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -389,5 +390,85 @@ func TestRelaxedConfigForAttemptAppliesCumulativeFactors(t *testing.T) {
 	}
 	if cfg.MinDownloadSpeed != 100 || cfg.MaxLatency != 200 {
 		t.Fatalf("input config mutated: speed=%d latency=%d", cfg.MinDownloadSpeed, cfg.MaxLatency)
+	}
+}
+
+func fakeProber(infos map[string]*IncrementalInfo, delay time.Duration) func(string) (*IncrementalInfo, error) {
+	return func(addr string) (*IncrementalInfo, error) {
+		time.Sleep(delay)
+		if info, ok := infos[addr]; ok {
+			return info, nil
+		}
+		return nil, errors.New("no incremental")
+	}
+}
+
+func goodNodes(addrs ...string) []NodeEvaluationResult {
+	var out []NodeEvaluationResult
+	for i, a := range addrs {
+		out = append(out, NodeEvaluationResult{RPC: a, Speed: float64(100 - i), Status: "good"})
+	}
+	return out
+}
+
+func TestFindMatchingIncrementalParallelReturnsMatchingBase(t *testing.T) {
+	infos := map[string]*IncrementalInfo{
+		"a": {NodeRPC: "a", BaseSlot: 900, EndSlot: 1000},
+		"b": {NodeRPC: "b", BaseSlot: 500, EndSlot: 1000},
+		"c": {NodeRPC: "c", BaseSlot: 500, EndSlot: 1010},
+	}
+	got, err := findMatchingIncrementalParallel(goodNodes("a", "b", "c"), 500, 0, 3, nil, fakeProber(infos, 0))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.BaseSlot != 500 {
+		t.Fatalf("got base %d, want 500", got.BaseSlot)
+	}
+}
+
+func TestFindMatchingIncrementalParallelNoMatchingBase(t *testing.T) {
+	infos := map[string]*IncrementalInfo{
+		"a": {NodeRPC: "a", BaseSlot: 900, EndSlot: 1000},
+		"b": {NodeRPC: "b", BaseSlot: 800, EndSlot: 1000},
+	}
+	if got, err := findMatchingIncrementalParallel(goodNodes("a", "b", "c"), 500, 0, 2, nil, fakeProber(infos, 0)); err == nil {
+		t.Fatalf("expected error, got %+v", got)
+	}
+}
+
+func TestFindMatchingIncrementalParallelRejectsStaleMatch(t *testing.T) {
+	infos := map[string]*IncrementalInfo{"a": {NodeRPC: "a", BaseSlot: 500, EndSlot: 600}}
+	if got, err := findMatchingIncrementalParallel(goodNodes("a"), 500, 900, 1, nil, fakeProber(infos, 0)); err == nil {
+		t.Fatalf("expected stale match to be rejected, got %+v", got)
+	}
+}
+
+func TestFindMatchingIncrementalParallelSkipsExcludedAndUnhealthy(t *testing.T) {
+	infos := map[string]*IncrementalInfo{
+		"excluded": {NodeRPC: "excluded", BaseSlot: 500, EndSlot: 1000},
+		"bad":      {NodeRPC: "bad", BaseSlot: 500, EndSlot: 1000},
+	}
+	results := append(goodNodes("excluded"), NodeEvaluationResult{RPC: "bad", Speed: 1, Status: "bad"})
+	exclude := func(rpc string) bool { return rpc == "excluded" }
+	if got, err := findMatchingIncrementalParallel(results, 500, 0, 2, exclude, fakeProber(infos, 0)); err == nil {
+		t.Fatalf("expected no candidates, got %+v", got)
+	}
+}
+
+func TestFindMatchingIncrementalParallelProbesConcurrently(t *testing.T) {
+	// 4 nodes x 100ms each: serial would take >=400ms, 4 workers should take ~100ms.
+	start := time.Now()
+	_, err := findMatchingIncrementalParallel(goodNodes("a", "b", "c", "d"), 500, 0, 4, nil, fakeProber(nil, 100*time.Millisecond))
+	if err == nil {
+		t.Fatal("expected no match")
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("probes ran serially: took %v", elapsed)
+	}
+}
+
+func TestFindMatchingIncrementalParallelInvalidSlot(t *testing.T) {
+	if _, err := findMatchingIncrementalParallel(goodNodes("a"), 0, 0, 1, nil, fakeProber(nil, 0)); err == nil {
+		t.Fatal("expected error for slot 0")
 	}
 }

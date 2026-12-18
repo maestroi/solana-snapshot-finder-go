@@ -114,6 +114,29 @@ func fullSlotForRPC(results []rpc.NodeEvaluationResult, rpcAddr string) int {
 	return 0
 }
 
+const (
+	incrementalProbeWorkers = 5
+	incrementalProbeTimeout = 3 * time.Second
+)
+
+type incrementalFinder func(fullSlot, minEndSlot int) (*rpc.IncrementalInfo, error)
+
+// chooseIncrementalSource picks the node to fetch an incremental from when we
+// already hold a fresh full snapshot and only need a newer incremental. Remote
+// incrementals are built on the remote's own full snapshot, so only one whose base
+// slot equals our local full is usable. Returns "" when no node has one, in which
+// case the caller must download a new full snapshot instead.
+func chooseIncrementalSource(localFullSlot, referenceSlot, incrementalThreshold int, find incrementalFinder) string {
+	info, err := find(localFullSlot, referenceSlot-incrementalThreshold)
+	if err != nil {
+		log.Printf("No node has a fresh incremental matching local full snapshot %d: %v", localFullSlot, err)
+		return ""
+	}
+	log.Printf("Selected incremental from %s (base=%d, end=%d) matching local full snapshot %d",
+		info.NodeRPC, info.BaseSlot, info.EndSlot, localFullSlot)
+	return info.NodeRPC
+}
+
 // processSnapshots manages the snapshot download process
 func processSnapshots(cfg config.Config) {
 	// Create snapshot directory if it doesn't exist
@@ -258,6 +281,7 @@ func processSnapshots(cfg config.Config) {
 	log.Println("Phase: download — starting snapshot downloads")
 	maxDownloadRetries := cfg.MaxDownloadRetries
 	cooldown := &rpc.HostCooldown{}
+	incrementalOnly := needIncremental && !needFull
 	for downloadAttempt := 1; downloadAttempt <= maxDownloadRetries; downloadAttempt++ {
 		if downloadAttempt > 1 {
 			waitForRetry(cooldown, time.Sleep)
@@ -299,6 +323,27 @@ func processSnapshots(cfg config.Config) {
 		}
 
 		var safetyIncrementalRPC string
+		var matchedIncrementalRPC string
+
+		// Incremental-only run: the node chosen for its speed usually has an incremental
+		// built on a different full snapshot than ours, which agave would ignore. Find a
+		// node whose incremental base equals our local full, or fall back to a new full.
+		if incrementalOnly && !needFull {
+			localFullSlot, err := snapshot.LocalFullSlot(cfg.SnapshotPath)
+			if err == nil {
+				matchedIncrementalRPC = chooseIncrementalSource(localFullSlot, referenceSlot, cfg.IncrementalThreshold,
+					func(fullSlot, minEndSlot int) (*rpc.IncrementalInfo, error) {
+						return rpc.FindMatchingIncrementalParallel(results, fullSlot, minEndSlot,
+							incrementalProbeWorkers, incrementalProbeTimeout, cooldown.IsExcluded)
+					})
+			} else {
+				log.Printf("Could not determine local full snapshot slot: %v", err)
+			}
+			if matchedIncrementalRPC == "" {
+				log.Println("Downloading a new full snapshot with a matching incremental instead")
+				needFull = true
+			}
+		}
 
 		// Download full snapshot if needed
 		if needFull {
@@ -360,6 +405,9 @@ func processSnapshots(cfg config.Config) {
 			if safetyIncrementalRPC != "" && safetyIncrementalRPC != bestRPC {
 				// Prefer a node we already know has a matching incremental
 				incSource = safetyIncrementalRPC
+			}
+			if matchedIncrementalRPC != "" {
+				incSource = matchedIncrementalRPC
 			}
 			if err := snapshot.DownloadSnapshot(incSource, cfg, "incremental-", referenceSlot); err != nil {
 				log.Printf("Failed to download incremental snapshot on attempt %d: %v", downloadAttempt, err)
