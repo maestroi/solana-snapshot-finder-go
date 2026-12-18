@@ -36,9 +36,11 @@ func TestDownloadSnapshotReturnsHTTPStatusErrorWithRetryAfter(t *testing.T) {
 }
 
 // downloadIncrementalAgainstLocalFull spins up a server that serves a single
-// incremental snapshot with the given base/end slots, seeds dir with a local
-// full snapshot at localFullSlot, and runs DownloadSnapshot against it.
-func downloadIncrementalAgainstLocalFull(t *testing.T, localFullSlot, incBaseSlot, incEndSlot int) (dir, incPath string, err error) {
+// incremental snapshot with the given base/end slots and seeds dir with a local
+// full snapshot at localFullSlot. expectedBaseSlot=0 exercises the normal
+// download path (which derives the expected base from disk); a positive value
+// exercises the safety path with an explicitly expected remote full base.
+func downloadIncrementalAgainstLocalFull(t *testing.T, localFullSlot, incBaseSlot, incEndSlot, expectedBaseSlot int) (dir, incPath string, err error) {
 	t.Helper()
 	dir = t.TempDir()
 	fullName := fmt.Sprintf("snapshot-%d-AbCdEfGhIjKlMnOpQrStUvWx.tar.zst", localFullSlot)
@@ -54,17 +56,22 @@ func downloadIncrementalAgainstLocalFull(t *testing.T, localFullSlot, incBaseSlo
 	}))
 	t.Cleanup(server.Close)
 
-	err = DownloadSnapshot(server.URL, config.Config{
+	cfg := config.Config{
 		SnapshotPath:         dir,
 		IncrementalThreshold: 100000,
-	}, "incremental", incEndSlot)
+	}
+	if expectedBaseSlot > 0 {
+		err = DownloadIncrementalSnapshot(server.URL, cfg, incEndSlot, expectedBaseSlot)
+	} else {
+		err = DownloadSnapshot(server.URL, cfg, "incremental", incEndSlot)
+	}
 
 	incPath = filepath.Join(dir, "remote", incName)
 	return dir, incPath, err
 }
 
 func TestDownloadSnapshotRemovesIncrementalOlderThanLocalFull(t *testing.T) {
-	_, incPath, err := downloadIncrementalAgainstLocalFull(t, 1000, 500, 999)
+	_, incPath, err := downloadIncrementalAgainstLocalFull(t, 1000, 500, 999, 0)
 
 	var validationErr *ValidationError
 	if !errors.As(err, &validationErr) {
@@ -75,22 +82,46 @@ func TestDownloadSnapshotRemovesIncrementalOlderThanLocalFull(t *testing.T) {
 	}
 }
 
-func TestDownloadSnapshotKeepsIncrementalAheadOfLocalFull(t *testing.T) {
-	// Simulates a "safety" incremental fetched before a newer full snapshot
-	// lands: its base matches the remote full, but the *local* full on disk
-	// is still the older/stale one, so base slot > local full slot.
-	_, incPath, err := downloadIncrementalAgainstLocalFull(t, 100, 999, 1000)
+func TestDownloadSnapshotRemovesIncrementalAheadOfLocalFull(t *testing.T) {
+	_, incPath, err := downloadIncrementalAgainstLocalFull(t, 100, 999, 1000, 0)
+
+	var validationErr *ValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("DownloadSnapshot() error = %v, want *ValidationError", err)
+	}
+	if _, statErr := os.Stat(incPath); !os.IsNotExist(statErr) {
+		t.Fatalf("ahead incremental stat error = %v, want file not found", statErr)
+	}
+}
+
+func TestDownloadIncrementalSnapshotKeepsSafetyIncrementalMatchingExpectedRemoteFull(t *testing.T) {
+	// Safety mode runs before the newer full lands. The local full is stale, but
+	// the incremental is valid because its base exactly matches the remote full
+	// slot that FindMatchingIncremental selected.
+	_, incPath, err := downloadIncrementalAgainstLocalFull(t, 100, 999, 1000, 999)
 
 	if err != nil {
-		t.Fatalf("DownloadSnapshot() error = %v, want nil (safety incremental should be kept)", err)
+		t.Fatalf("DownloadIncrementalSnapshot() error = %v, want nil", err)
 	}
 	if _, statErr := os.Stat(incPath); statErr != nil {
 		t.Fatalf("safety incremental stat error = %v, want file present", statErr)
 	}
 }
 
+func TestDownloadIncrementalSnapshotRejectsWrongExpectedRemoteFull(t *testing.T) {
+	_, incPath, err := downloadIncrementalAgainstLocalFull(t, 100, 999, 1000, 998)
+
+	var validationErr *ValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("DownloadIncrementalSnapshot() error = %v, want *ValidationError", err)
+	}
+	if _, statErr := os.Stat(incPath); !os.IsNotExist(statErr) {
+		t.Fatalf("mismatched safety incremental stat error = %v, want file not found", statErr)
+	}
+}
+
 func TestDownloadSnapshotKeepsIncrementalMatchingLocalFull(t *testing.T) {
-	_, incPath, err := downloadIncrementalAgainstLocalFull(t, 100, 100, 1000)
+	_, incPath, err := downloadIncrementalAgainstLocalFull(t, 100, 100, 1000, 0)
 
 	if err != nil {
 		t.Fatalf("DownloadSnapshot() error = %v, want nil", err)
